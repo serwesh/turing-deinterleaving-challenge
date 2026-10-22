@@ -376,6 +376,105 @@ def embed_caesar(args) -> None:
     (out / "meta.json").write_text(json.dumps(meta, indent=2, default=str))
 
 
+# ------------------------------------------------------------ full test set (one run)
+
+
+def _full_read(file: str, starts: list[int], stats: dict):
+    _, starts, data, _ = _read(file, starts)
+    return file, starts, seq_features(data, stats)
+
+
+def embed_full(args) -> None:
+    """Embed every test window of one mode with one trained run, file by file (resumable)."""
+
+    from multiprocessing import Pool
+
+    import pandas as pd
+    import torch
+
+    sys.path.insert(0, str(CAESAR))
+    from applications.sequential.factory import resolve_model
+
+    run = OUT / args.mode / "runs" / args.run
+    ck = torch.load(run / "checkpoint.pt", map_location="cpu", weights_only=False)
+    meta, stats = ck["meta"], ck["feature_stats"]
+    spec = resolve_model(meta["model"])
+    model = spec.build_model(in_dim=6, opts=spec.parse_impl_opts([f"embed_dim={meta['args']['embed_dim']}"]))
+    model.load_state_dict(ck["state_dict"])
+    dev = torch.device(f"cuda:{args.gpu}")
+    model.to(dev).eval()
+    out = OUT / args.mode / "full" / args.run / "emb"
+    out.mkdir(parents=True, exist_ok=True)
+    win = pd.read_csv(BENCH / args.mode / "windows_test.csv")
+    groups = [(f, st) for f, st in win.groupby("file").start.apply(list).items()
+              if not (out / f"{Path(f).stem}.npy").exists()]
+    print(f"{len(win)} windows in {win.file.nunique()} files; {len(groups)} files to embed", flush=True)
+    t0 = time.time()
+    with Pool(args.workers) as pool:
+        for n, (f, starts, feats) in enumerate(pool.imap_unordered(lambda_read, [(f, st, stats) for f, st in groups]), 1):
+            emb = np.empty((len(feats), WINDOW, meta["args"]["embed_dim"]), np.float16)
+            with torch.no_grad():
+                for s in range(0, len(feats), args.batch):
+                    xb = torch.from_numpy(feats[s : s + args.batch]).to(dev)
+                    z = model(xb, torch.ones(xb.shape[:2], dtype=torch.bool, device=dev)).float()
+                    z = torch.nn.functional.normalize(z, dim=-1) if meta["requires_normalized"] else z / meta["scale"]
+                    emb[s : s + len(xb)] = z.cpu().numpy().astype(np.float16)
+            np.save(out / f"{Path(f).stem}.npy", emb)
+            np.save(out / f"{Path(f).stem}.starts.npy", np.asarray(starts))
+            if n % 10 == 0 or n == len(groups):
+                print(f"  {n}/{len(groups)} files ({time.time() - t0:.0f}s)", flush=True)
+
+
+def lambda_read(job):
+    return _full_read(*job)
+
+
+def _score_full_file(mode: str, run: str, file: str, mcs: int, ms):
+    from sklearn.cluster import HDBSCAN
+
+    from tsrd_next import fast_scores
+
+    emb_dir = OUT / mode / "full" / run / "emb"
+    emb = np.load(emb_dir / f"{Path(file).stem}.npy")
+    starts = np.load(emb_dir / f"{Path(file).stem}.starts.npy").tolist()
+    _, _, _, labels = _read(file, starts)
+    rows = []
+    for s, e, y in zip(starts, emb, labels):
+        pred = HDBSCAN(min_cluster_size=mcs, min_samples=ms, copy=True).fit_predict(e.astype(np.float64))
+        rows.append({"file": file, "start": s, "n_emitters": len(np.unique(y)),
+                     "n_clusters": len(np.unique(pred[pred != -1])), "noise_frac": float((pred == -1).mean()),
+                     **fast_scores(pred, y)})
+    return rows
+
+
+def score_full(args) -> None:
+    """HDBSCAN (the run's validation-tuned 'alone' setting) + official metrics on every test window."""
+
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+
+    import pandas as pd
+
+    pick = json.loads((OUT / args.mode / "eval" / "chosen.json").read_text())[args.run]["alone"]
+    win = pd.read_csv(BENCH / args.mode / "windows_test.csv")
+    files = sorted(win.file.unique())
+    print(f"scoring {len(win)} windows, HDBSCAN min_cluster_size={pick['min_cluster_size']} "
+          f"min_samples={pick['min_samples']}", flush=True)
+    rows = []
+    with ProcessPoolExecutor(args.workers) as pool:
+        futs = [pool.submit(_score_full_file, args.mode, args.run, f, pick["min_cluster_size"], pick["min_samples"])
+                for f in files]
+        for n, fut in enumerate(as_completed(futs), 1):
+            rows.extend(fut.result())
+            if n % 24 == 0 or n == len(futs):
+                print(f"  {n}/{len(futs)} files", flush=True)
+    d = pd.DataFrame(rows)
+    out = OUT / args.mode / "full" / args.run
+    d.to_csv(out / "test_per_window.csv.gz", index=False)
+    cols = ["V-measure", "Homogeneity", "Completeness", "Adjusted Rand Index", "Adjusted Mutual Information",
+            "MCC", "F1", "noise_frac", "n_clusters"]
+    print(d[cols].median().round(4).to_string(), f"\nwindows {len(d)}", flush=True)
+
+
 # --------------------------------------------------------------------------- eval
 
 HDBSCAN_GRID = [(mcs, ms) for mcs in (3, 5, 8, 12, 20) for ms in (1, 3, 5, None)]  # as M4
@@ -559,6 +658,18 @@ def main() -> None:
     c.add_argument("--gpu", type=int, default=0)
     c.add_argument("--workers", type=int, default=16)
     c.set_defaults(func=embed_caesar)
+    ef = sub.add_parser("embed-full")
+    ef.add_argument("--mode", default="stare")
+    ef.add_argument("--run", required=True, help="e.g. lstm__supcon")
+    ef.add_argument("--gpu", type=int, default=1)
+    ef.add_argument("--batch", type=int, default=64)
+    ef.add_argument("--workers", type=int, default=8, help="processes reading windows and building features")
+    ef.set_defaults(func=embed_full)
+    sf = sub.add_parser("score-full")
+    sf.add_argument("--mode", default="stare")
+    sf.add_argument("--run", required=True)
+    sf.add_argument("--workers", type=int, default=32)
+    sf.set_defaults(func=score_full)
     e = sub.add_parser("eval")
     e.add_argument("--modes", nargs="+", default=["scan", "stare"])
     e.add_argument("--workers", type=int, default=32)
