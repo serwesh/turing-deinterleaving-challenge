@@ -499,7 +499,7 @@ EXTENDED_GRID = [(mcs, ms) for mcs in (2, 3, 4, 5, 8) for ms in (1, 2, 3, 5, Non
 AGGLO_THRESHOLDS = (0.05, 0.075, 0.1, 0.125, 0.15, 0.2, 0.25, 0.3, 0.4)
 
 
-def _configs(grid: str = "m4", variants=("alone", "joined")):
+def _configs(grid: str = "m4", variants=("alone", "joined"), thresholds=AGGLO_THRESHOLDS):
     pairs = EXTENDED_GRID if grid == "extended" else HDBSCAN_GRID
     out = []
     if "alone" in variants:
@@ -507,7 +507,7 @@ def _configs(grid: str = "m4", variants=("alone", "joined")):
     if "joined" in variants:
         out += [("joined", w, mcs, ms) for w in JOIN_WEIGHTS for mcs, ms in pairs]
     if "agglo" in variants:
-        out += [("agglo", None, t, "average") for t in AGGLO_THRESHOLDS]
+        out += [("agglo", None, t, "average") for t in thresholds]
     return out
 
 
@@ -570,7 +570,7 @@ def evaluate(args) -> None:
         chosen_path = out / "chosen.json"
         chosen = json.loads(chosen_path.read_text()) if chosen_path.exists() else {}
         todo = [r for r in runs if r not in chosen]
-        configs = _configs(args.grid, variants)
+        configs = _configs(args.grid, variants, tuple(args.agglo_thresholds))
         n_tune = len(np.load(OUT / mode / "data" / "lab_tune.npy", mmap_mode="r"))
         if todo:
             print(f"[{mode}] tuning {len(todo)} runs x {len(configs)} configs x {n_tune} windows", flush=True)
@@ -720,6 +720,8 @@ def main() -> None:
     e.add_argument("--variants", nargs="+", choices=("alone", "joined", "agglo"), default=["alone", "joined"],
                    help="alone/joined: HDBSCAN on the embedding (joined: with physical features); agglo: "
                         "average-linkage cosine agglomerative clustering")
+    e.add_argument("--agglo-thresholds", nargs="+", type=float, default=list(AGGLO_THRESHOLDS),
+                   help="cosine distance cuts tried for agglo (triplet embeddings need cuts below 0.05)")
     e.set_defaults(func=evaluate)
     args = ap.parse_args()
     args.func(args)
