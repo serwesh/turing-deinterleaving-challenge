@@ -157,8 +157,8 @@ def build(args) -> None:
 # -------------------------------------------------------------------------- train
 
 
-def run_dir(mode: str, model: str, loss: str) -> Path:
-    return OUT / mode / "runs" / f"{model}__{loss}"
+def run_dir(mode: str, model: str, loss: str, tag: str = "") -> Path:
+    return OUT / mode / "runs" / (f"{model}__{loss}__{tag}" if tag else f"{model}__{loss}")
 
 
 def train(args) -> None:
@@ -170,7 +170,10 @@ def train(args) -> None:
     from applications.sequential.factory import resolve_model
     from applications.sequential.losses.factory import get_sequence_loss
 
-    data, out = OUT / args.mode / "data", run_dir(args.mode, args.model, args.loss)
+    data, out = OUT / args.mode / "data", run_dir(args.mode, args.model, args.loss, args.tag)
+    if (out / "meta.json").exists():
+        msg = f"{out} already holds a finished run; pass a new --tag instead of overwriting it"
+        raise SystemExit(msg)
     out.mkdir(parents=True, exist_ok=True)
     (out / "error.txt").unlink(missing_ok=True)
     torch.manual_seed(args.seed)
@@ -205,7 +208,14 @@ def train(args) -> None:
         with torch.no_grad():
             for s in range(0, len(x_va), args.batch):
                 xb, yb, m = batch(x_va, y_va, np.arange(s, min(s + args.batch, len(x_va))))
-                total += float(criterion(model(xb, m), yb, m).loss) * len(yb)
+                o = criterion(model(xb, m), yb, m)
+                value = float(o.loss)
+                if args.select == "valid_hinge":
+                    # Batch-all triplet loss averages over ACTIVE triplets only, so it rises as easy triplets
+                    # stop violating the margin and cannot pick a checkpoint. Scale it by the violating fraction
+                    # to get the hinge averaged over every valid triplet, which falls as the embedding improves.
+                    value *= float(o.info.get("frac_violating", 1.0))
+                total += value * len(yb)
         model.train()
         return total / len(x_va)
 
@@ -481,15 +491,35 @@ HDBSCAN_GRID = [(mcs, ms) for mcs in (3, 5, 8, 12, 20) for ms in (1, 3, 5, None)
 JOIN_WEIGHTS = (0.5, 1.0)
 
 
-def _configs():
-    return [("alone", None, mcs, ms) for mcs, ms in HDBSCAN_GRID] + [
-        ("joined", w, mcs, ms) for w in JOIN_WEIGHTS for mcs, ms in HDBSCAN_GRID
-    ]
+# The M4 grid's smallest min_cluster_size (3) was its best for every top run, so the extended grid adds 2 and
+# min_samples 2: an emitter with 2 pulses in a window can then form a cluster.
+EXTENDED_GRID = [(mcs, ms) for mcs in (2, 3, 4, 5, 8) for ms in (1, 2, 3, 5, None)]
+# Average-linkage agglomerative clustering on cosine distance, cut at a distance threshold: no density estimate,
+# so a compact emitter of any size becomes one cluster and nothing is labelled noise.
+AGGLO_THRESHOLDS = (0.05, 0.075, 0.1, 0.125, 0.15, 0.2, 0.25, 0.3, 0.4)
+
+
+def _configs(grid: str = "m4", variants=("alone", "joined")):
+    pairs = EXTENDED_GRID if grid == "extended" else HDBSCAN_GRID
+    out = []
+    if "alone" in variants:
+        out += [("alone", None, mcs, ms) for mcs, ms in pairs]
+    if "joined" in variants:
+        out += [("joined", w, mcs, ms) for w in JOIN_WEIGHTS for mcs, ms in pairs]
+    if "agglo" in variants:
+        out += [("agglo", None, t, "average") for t in AGGLO_THRESHOLDS]
+    return out
 
 
 def _cluster(phys, emb, variant, w, mcs, ms):
     from sklearn.cluster import HDBSCAN
 
+    if variant == "agglo":  # mcs carries the distance threshold, ms the linkage
+        from scipy.cluster.hierarchy import fcluster, linkage
+        from scipy.spatial.distance import pdist
+
+        tree = linkage(pdist(emb, metric="cosine"), method=ms)
+        return fcluster(tree, t=mcs, criterion="distance") - 1
     z = emb if variant == "alone" else np.hstack([phys, w * emb])
     return HDBSCAN(min_cluster_size=mcs, min_samples=ms, copy=True).fit_predict(z)
 
@@ -526,18 +556,21 @@ def evaluate(args) -> None:
 
     import pandas as pd
 
+    variants = tuple(args.variants)
     for mode in args.modes:
-        out = OUT / mode / "eval"
+        out = OUT / mode / args.out_name
         out.mkdir(parents=True, exist_ok=True)
         runs_dir = OUT / mode / "runs"
         runs = sorted(p.name for p in runs_dir.iterdir() if (p / "emb_test.npy").exists()
                       and (p / "meta.json").exists()) if runs_dir.exists() else []
+        if args.runs:
+            runs = [r for r in runs if r in set(args.runs)]
         if not runs:
             continue
         chosen_path = out / "chosen.json"
         chosen = json.loads(chosen_path.read_text()) if chosen_path.exists() else {}
         todo = [r for r in runs if r not in chosen]
-        configs = _configs()
+        configs = _configs(args.grid, variants)
         n_tune = len(np.load(OUT / mode / "data" / "lab_tune.npy", mmap_mode="r"))
         if todo:
             print(f"[{mode}] tuning {len(todo)} runs x {len(configs)} configs x {n_tune} windows", flush=True)
@@ -552,11 +585,13 @@ def evaluate(args) -> None:
             for r in todo:
                 m = med[med.run == r].set_index("k").v
                 pick = {}
-                for variant in ("alone", "joined"):
+                for variant in variants:
                     ks = [k for k, c in enumerate(configs) if c[0] == variant]
                     best = max(ks, key=lambda k: m[k])
                     _, w, mcs, ms = configs[best]
                     pick[variant] = {"w": w, "min_cluster_size": mcs, "min_samples": ms, "val_median_v": float(m[best])}
+                    if variant == "agglo":
+                        pick[variant].update(distance_threshold=mcs, linkage=ms)
                 chosen[r] = pick
             chosen_path.write_text(json.dumps(chosen, indent=2))
             med.to_csv(out / "tuning_all.csv", mode="a", header=not (out / "tuning_all.csv").exists(), index=False)
@@ -573,7 +608,7 @@ def evaluate(args) -> None:
                 futs = {}
                 for r in todo:
                     cfg = [(v, chosen[r][v]["w"], chosen[r][v]["min_cluster_size"], chosen[r][v]["min_samples"])
-                           for v in ("alone", "joined")]
+                           for v in variants]
                     for lo in range(0, n_test, 400):
                         futs[pool.submit(_eval_job, mode, r, "test", lo, min(lo + 400, n_test), cfg, True)] = r
                 rows: dict[str, list] = {r: [] for r in todo}
@@ -585,13 +620,13 @@ def evaluate(args) -> None:
                     if left[r] == 0:
                         pd.DataFrame(rows.pop(r)).to_csv(out / f"test_{r}.csv.gz", index=False)
                         print(f"  {r} tested", flush=True)
-        summarize(mode)
+        summarize(mode, args.out_name)
 
 
-def summarize(mode: str) -> None:
+def summarize(mode: str, out_name: str = "eval") -> None:
     import pandas as pd
 
-    out = OUT / mode / "eval"
+    out = OUT / mode / out_name
     chosen = json.loads((out / "chosen.json").read_text())
     win = pd.read_csv(OUT / mode / "data" / "windows_test.csv")
     rows = []
@@ -601,7 +636,9 @@ def summarize(mode: str) -> None:
         meta = json.loads((OUT / mode / "runs" / run / "meta.json").read_text())
         for variant, g in d.groupby("variant"):
             rows.append({
-                "model": meta["model"], "loss": meta["loss"], "variant": variant,
+                "run": run, "model": meta["model"], "loss": meta["loss"], "variant": variant,
+                "seed": meta.get("args", {}).get("seed"), "steps": meta.get("args", {}).get("steps"),
+                "select": meta.get("args", {}).get("select", "loss"),
                 "val_median_v": chosen[run][variant]["val_median_v"],
                 **{k: g[k].median() for k in ("V-measure", "Homogeneity", "Completeness", "Adjusted Rand Index",
                                              "Adjusted Mutual Information", "MCC", "F1", "noise_frac", "n_clusters")
@@ -642,6 +679,10 @@ def main() -> None:
     t.add_argument("--val-every", type=int, default=250)
     t.add_argument("--patience", type=int, default=6, help="validation checks without improvement")
     t.add_argument("--seed", type=int, default=11)
+    t.add_argument("--tag", default="", help="run directory suffix, so a new run never overwrites an existing one")
+    t.add_argument("--select", choices=("loss", "valid_hinge"), default="loss",
+                   help="checkpoint criterion: validation loss, or (batch-all triplet) the hinge over all "
+                        "valid triplets")
     t.set_defaults(func=train)
     q = sub.add_parser("queue")
     q.add_argument("--modes", nargs="+", default=["scan", "stare"])
@@ -673,6 +714,12 @@ def main() -> None:
     e = sub.add_parser("eval")
     e.add_argument("--modes", nargs="+", default=["scan", "stare"])
     e.add_argument("--workers", type=int, default=32)
+    e.add_argument("--out-name", default="eval", help="evaluation folder under each mode (keeps earlier picks intact)")
+    e.add_argument("--grid", choices=("m4", "extended"), default="m4")
+    e.add_argument("--runs", nargs="*", default=[], help="only these run directories (default: all)")
+    e.add_argument("--variants", nargs="+", choices=("alone", "joined", "agglo"), default=["alone", "joined"],
+                   help="alone/joined: HDBSCAN on the embedding (joined: with physical features); agglo: "
+                        "average-linkage cosine agglomerative clustering")
     e.set_defaults(func=evaluate)
     args = ap.parse_args()
     args.func(args)
