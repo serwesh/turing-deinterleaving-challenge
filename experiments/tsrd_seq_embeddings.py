@@ -150,7 +150,12 @@ def main() -> None:
     ap.add_argument("--out", default="embedding_diagnostics.csv", help="file name under each mode's eval/")
     args = ap.parse_args()
     for mode in args.modes:
-        runs = args.runs or sorted(p.name for p in (OUT / mode / "runs").iterdir() if (p / "emb_test.npy").exists())
+        have = sorted(p.name for p in (OUT / mode / "runs").iterdir() if (p / "emb_test.npy").exists())
+        # A named run trained for one mode only (e.g. the stare patience run) is skipped in the other mode.
+        runs = [r for r in args.runs if r in have] if args.runs else have
+        skipped = sorted(set(args.runs) - set(runs))
+        if skipped:
+            print(f"[{mode}] no embeddings for {skipped}; skipped", flush=True)
         runs = [*runs, PHYSICAL]
         n = len(np.load(OUT / mode / "data" / "lab_test.npy", mmap_mode="r"))
         rng = np.random.default_rng(11)

@@ -45,7 +45,8 @@ WINDOW = 1024
 TOA, CF, PW, AOA, AMP = range(5)
 MODELS = ("gru", "bigru", "lstm", "bilstm")
 LOSSES = ("triplet", "ntxent", "supcon", "multi_similarity")
-ROOT = Path("/srv/NAS_BACKUP_20260916/TuringData")
+LEGACY_ROOT = Path("/srv/NAS_BACKUP_20260916/TuringData")  # where the window indexes were built (removed 9 Dec 2026)
+ROOT = Path(os.environ.get("TSRD_ROOT", LEGACY_ROOT if LEGACY_ROOT.exists() else "/mnt/TuringData"))
 BENCH = Path.home() / "tdc_runs" / "tsrd_benchmark"
 NEXT = Path.home() / "tdc_runs" / "tsrd_next"
 OUT = Path.home() / "tdc_runs" / "tsrd_seq"
@@ -84,10 +85,22 @@ def relabel(labels: np.ndarray) -> np.ndarray:
 # -------------------------------------------------------------------------- build
 
 
+def h5_path(file: str) -> str:
+    """The window indexes store each file under the root it had when they were built; map that onto ROOT."""
+
+    path = Path(file)
+    if path.exists():
+        return file
+    try:
+        return str(ROOT / path.relative_to(LEGACY_ROOT))
+    except ValueError:
+        return file
+
+
 def _read(file: str, starts: list[int]):
     import h5py
 
-    with h5py.File(file, "r") as f:
+    with h5py.File(h5_path(file), "r") as f:
         data = np.stack([f["data"][s : s + WINDOW] for s in starts]).astype(np.float32)
         labels = np.stack([f["labels"][s : s + WINDOW].reshape(-1) for s in starts]).astype(np.int32)
     return file, starts, data, labels
@@ -439,9 +452,7 @@ def lambda_read(job):
     return _full_read(*job)
 
 
-def _score_full_file(mode: str, run: str, file: str, mcs: int, ms):
-    from sklearn.cluster import HDBSCAN
-
+def _score_full_file(mode: str, run: str, file: str, mcs, ms, variant: str = "alone"):
     from tsrd_next import fast_scores
 
     emb_dir = OUT / mode / "full" / run / "emb"
@@ -450,7 +461,7 @@ def _score_full_file(mode: str, run: str, file: str, mcs: int, ms):
     _, _, _, labels = _read(file, starts)
     rows = []
     for s, e, y in zip(starts, emb, labels):
-        pred = HDBSCAN(min_cluster_size=mcs, min_samples=ms, copy=True).fit_predict(e.astype(np.float64))
+        pred = _cluster(None, e.astype(np.float64), variant, None, mcs, ms)
         rows.append({"file": file, "start": s, "n_emitters": len(np.unique(y)),
                      "n_clusters": len(np.unique(pred[pred != -1])), "noise_frac": float((pred == -1).mean()),
                      **fast_scores(pred, y)})
@@ -458,28 +469,36 @@ def _score_full_file(mode: str, run: str, file: str, mcs: int, ms):
 
 
 def score_full(args) -> None:
-    """HDBSCAN (the run's validation-tuned 'alone' setting) + official metrics on every test window."""
+    """The run's validation-tuned clustering (HDBSCAN 'alone' or agglomerative) + official metrics on every test
+    window; the setting comes from ``--from-eval``/chosen.json, never from the test windows."""
 
     from concurrent.futures import ProcessPoolExecutor, as_completed
 
     import pandas as pd
 
-    pick = json.loads((OUT / args.mode / "eval" / "chosen.json").read_text())[args.run]["alone"]
+    pick = json.loads((OUT / args.mode / args.from_eval / "chosen.json").read_text())[args.run][args.variant]
+    out = OUT / args.mode / "full" / args.run
+    target = out / ("test_per_window.csv.gz" if args.variant == "alone" and args.from_eval == "eval"
+                    else f"test_per_window__{args.from_eval}__{args.variant}.csv.gz")
+    if target.exists():
+        msg = f"{target} exists; it is kept as scored"
+        raise SystemExit(msg)
     win = pd.read_csv(BENCH / args.mode / "windows_test.csv")
     files = sorted(win.file.unique())
-    print(f"scoring {len(win)} windows, HDBSCAN min_cluster_size={pick['min_cluster_size']} "
-          f"min_samples={pick['min_samples']}", flush=True)
+    label = "agglomerative distance_threshold" if args.variant == "agglo" else "HDBSCAN min_cluster_size"
+    print(f"scoring {len(win)} windows, {label}={pick['min_cluster_size']} "
+          f"{'linkage' if args.variant == 'agglo' else 'min_samples'}={pick['min_samples']} "
+          f"(picked in {args.from_eval})", flush=True)
     rows = []
     with ProcessPoolExecutor(args.workers) as pool:
-        futs = [pool.submit(_score_full_file, args.mode, args.run, f, pick["min_cluster_size"], pick["min_samples"])
-                for f in files]
+        futs = [pool.submit(_score_full_file, args.mode, args.run, f, pick["min_cluster_size"], pick["min_samples"],
+                            args.variant) for f in files]
         for n, fut in enumerate(as_completed(futs), 1):
             rows.extend(fut.result())
             if n % 24 == 0 or n == len(futs):
                 print(f"  {n}/{len(futs)} files", flush=True)
     d = pd.DataFrame(rows)
-    out = OUT / args.mode / "full" / args.run
-    d.to_csv(out / "test_per_window.csv.gz", index=False)
+    d.to_csv(target, index=False)
     cols = ["V-measure", "Homogeneity", "Completeness", "Adjusted Rand Index", "Adjusted Mutual Information",
             "MCC", "F1", "noise_frac", "n_clusters"]
     print(d[cols].median().round(4).to_string(), f"\nwindows {len(d)}", flush=True)
@@ -511,15 +530,26 @@ def _configs(grid: str = "m4", variants=("alone", "joined"), thresholds=AGGLO_TH
     return out
 
 
-def _cluster(phys, emb, variant, w, mcs, ms):
+def _agglo_tree(emb, method: str):
+    from scipy.cluster.hierarchy import linkage
+    from scipy.spatial.distance import pdist
+
+    return linkage(pdist(emb, metric="cosine"), method=method)
+
+
+def _cluster(phys, emb, variant, w, mcs, ms, trees: dict | None = None):
+    """Labels of one window. ``trees`` caches the agglomerative tree per linkage, so a threshold grid cuts one tree
+    instead of rebuilding it for every threshold (the cut is the same either way)."""
+
     from sklearn.cluster import HDBSCAN
 
     if variant == "agglo":  # mcs carries the distance threshold, ms the linkage
-        from scipy.cluster.hierarchy import fcluster, linkage
-        from scipy.spatial.distance import pdist
+        from scipy.cluster.hierarchy import fcluster
 
-        tree = linkage(pdist(emb, metric="cosine"), method=ms)
-        return fcluster(tree, t=mcs, criterion="distance") - 1
+        trees = {} if trees is None else trees
+        if ms not in trees:
+            trees[ms] = _agglo_tree(emb, ms)
+        return fcluster(trees[ms], t=mcs, criterion="distance") - 1
     z = emb if variant == "alone" else np.hstack([phys, w * emb])
     return HDBSCAN(min_cluster_size=mcs, min_samples=ms, copy=True).fit_predict(z)
 
@@ -540,8 +570,9 @@ def _eval_job(mode: str, run: str, split: str, lo: int, hi: int, configs: list, 
     for i in range(lo, hi):
         phys = transform(np.asarray(raw[i]), "physical", stats)
         e, y = np.asarray(emb[i], dtype=np.float64), np.asarray(lab[i])
+        trees: dict = {}
         for k, (variant, w, mcs, ms) in enumerate(configs):
-            pred = _cluster(phys, e, variant, w, mcs, ms)
+            pred = _cluster(phys, e, variant, w, mcs, ms, trees)
             if test:
                 rows.append({"run": run, "variant": variant, "i": i, "n_emitters": len(np.unique(y)),
                              "n_clusters": len(np.unique(pred[pred != -1])), "noise_frac": float((pred == -1).mean()),
@@ -582,19 +613,28 @@ def evaluate(args) -> None:
                     res.extend(fut.result())
             res = pd.DataFrame(res, columns=["run", "k", "i", "v"])
             med = res.groupby(["run", "k"]).v.median().reset_index()
+            stats = res.groupby(["run", "k"]).v.agg(
+                median_v="median", mean_v="mean", fail_share=lambda v: float((v < 0.9).mean())).reset_index()
             for r in todo:
-                m = med[med.run == r].set_index("k").v
+                st = stats[stats.run == r].set_index("k")
+                score = st.mean_v if args.select_by == "mean" else st.median_v
                 pick = {}
                 for variant in variants:
                     ks = [k for k, c in enumerate(configs) if c[0] == variant]
-                    best = max(ks, key=lambda k: m[k])
+                    best = max(ks, key=lambda k: score[k])
                     _, w, mcs, ms = configs[best]
-                    pick[variant] = {"w": w, "min_cluster_size": mcs, "min_samples": ms, "val_median_v": float(m[best])}
+                    pick[variant] = {"w": w, "min_cluster_size": mcs, "min_samples": ms,
+                                     "val_median_v": float(st.median_v[best]), "val_mean_v": float(st.mean_v[best]),
+                                     "val_fail_share": float(st.fail_share[best]), "select_by": args.select_by}
                     if variant == "agglo":
                         pick[variant].update(distance_threshold=mcs, linkage=ms)
                 chosen[r] = pick
             chosen_path.write_text(json.dumps(chosen, indent=2))
             med.to_csv(out / "tuning_all.csv", mode="a", header=not (out / "tuning_all.csv").exists(), index=False)
+            stats = stats.assign(variant=[configs[k][0] for k in stats.k], w=[configs[k][1] for k in stats.k],
+                                 param=[configs[k][2] for k in stats.k], param2=[configs[k][3] for k in stats.k])
+            stats_path = out / "tuning_stats.csv"
+            stats.to_csv(stats_path, mode="a", header=not stats_path.exists(), index=False)
 
         def tested(r: str) -> bool:  # files written before noise share was recorded are redone
             f = out / f"test_{r}.csv.gz"
@@ -710,6 +750,8 @@ def main() -> None:
     sf.add_argument("--mode", default="stare")
     sf.add_argument("--run", required=True)
     sf.add_argument("--workers", type=int, default=32)
+    sf.add_argument("--from-eval", default="eval", help="evaluation folder whose chosen.json holds the setting")
+    sf.add_argument("--variant", choices=("alone", "agglo"), default="alone")
     sf.set_defaults(func=score_full)
     e = sub.add_parser("eval")
     e.add_argument("--modes", nargs="+", default=["scan", "stare"])
@@ -720,6 +762,8 @@ def main() -> None:
     e.add_argument("--variants", nargs="+", choices=("alone", "joined", "agglo"), default=["alone", "joined"],
                    help="alone/joined: HDBSCAN on the embedding (joined: with physical features); agglo: "
                         "average-linkage cosine agglomerative clustering")
+    e.add_argument("--select-by", choices=("median", "mean"), default="median",
+                   help="validation statistic that picks each run's clustering setting (mean sees the failing tail)")
     e.add_argument("--agglo-thresholds", nargs="+", type=float, default=list(AGGLO_THRESHOLDS),
                    help="cosine distance cuts tried for agglo (triplet embeddings need cuts below 0.05)")
     e.set_defaults(func=evaluate)
